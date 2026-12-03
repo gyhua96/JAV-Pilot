@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import os
 import shutil
@@ -32,9 +33,11 @@ from .variant import DEFAULT_WEB_DOWNLOAD_VARIANT, normalize_web_download_varian
 from .verify import verify_video
 from .worker_common import (
     COPY_CHUNK_BYTES,
+    DEFAULT_HLS_SEGMENT_CONCURRENCY,
     DURABLE_CHECKPOINT_BYTES,
     DURABLE_CHECKPOINT_FRAGMENTS,
     MAX_ENCRYPTED_SEGMENT_BYTES,
+    MAX_HLS_SEGMENT_CONCURRENCY,
     MEDIA_SOCKET_TIMEOUT_SECONDS,
     MIN_STORAGE_ESTIMATE_FRAGMENTS,
     SEGMENT_RETRY_DELAYS,
@@ -54,6 +57,17 @@ from .worker_errors import (
 from ..core.storage import fsync_directory
 from .worker_files import exclusive_finalize_lock, require_free_space
 from .worker_task import JsonEventEmitter
+
+def _hls_segment_concurrency() -> int:
+    raw = os.environ.get("JAV_PILOT_WEB_DOWNLOAD_SEGMENT_CONCURRENCY", "").strip()
+    if not raw:
+        return DEFAULT_HLS_SEGMENT_CONCURRENCY
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_HLS_SEGMENT_CONCURRENCY
+    return max(1, min(value, MAX_HLS_SEGMENT_CONCURRENCY))
+
 
 def download_manifest(
     manifest_url: str,
@@ -279,158 +293,207 @@ def download_manifest(
             )
 
             key_cache: dict[str, bytes] = {}
+            key_lock = threading.Lock()
+            state_lock = threading.Lock()
+            store_lock = threading.Lock()
+            bandwidth_lock = threading.Lock()
+            in_flight_bytes = 0
+            stop_event = threading.Event()
+            first_error: BaseException | None = None
 
-            def encryption_key(key_uri: str) -> bytes:
+            def should_stop() -> bool:
+                return cancel_event.is_set() or stop_event.is_set()
+
+            def wait_backoff(seconds: float) -> bool:
+                deadline = time.monotonic() + seconds
+                while not should_stop():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    cancel_event.wait(min(0.25, remaining))
+                return True
+
+            def encryption_key(
+                key_uri: str,
+                worker_downloader: object,
+                worker_resolver: PublicHostResolver,
+            ) -> bytes:
                 key_url = require_worker_media_url(
                     urljoin(final_manifest_url, key_uri),
-                    resolver=PublicHostResolver(max_hosts=1),
+                    resolver=worker_resolver,
                 )
-                cached = key_cache.get(key_url)
-                if cached is not None:
-                    return cached
-                key_request = Request(key_url, headers=dict(transport_headers))
-                with downloader.urlopen(key_request) as key_response:
-                    require_worker_media_url(
-                        key_response.url,
-                        resolver=PublicHostResolver(max_hosts=1),
-                    )
-                    key = key_response.read(17)
-                if not isinstance(key, bytes) or len(key) != 16:
-                    raise WebDownloadWorkerError("HLS encryption key is invalid")
-                key_cache[key_url] = key
-                return key
+                with key_lock:
+                    cached = key_cache.get(key_url)
+                    if cached is not None:
+                        return cached
+                    key_request = Request(key_url, headers=dict(transport_headers))
+                    with worker_downloader.urlopen(key_request) as key_response:
+                        require_worker_media_url(
+                            key_response.url,
+                            resolver=worker_resolver,
+                        )
+                        key = key_response.read(17)
+                    if not isinstance(key, bytes) or len(key) != 16:
+                        raise WebDownloadWorkerError("HLS encryption key is invalid")
+                    key_cache[key_url] = key
+                    return key
 
-            for segment in playlist.segments:
+            def next_read_allowance() -> int:
+                if bandwidth_client is None:
+                    return COPY_CHUNK_BYTES
+                with bandwidth_lock:
+                    return bandwidth_client.allowance(COPY_CHUNK_BYTES)
+
+            def download_one_segment(
+                segment: object,
+                worker_downloader: object,
+                worker_resolver: PublicHostResolver,
+            ) -> None:
+                nonlocal completed_bytes, completed_count, downloaded_this_run, in_flight_bytes
                 raise_if_cancelled(cancel_event)
-                if store.is_completed(segment.index):
-                    continue
+                if stop_event.is_set():
+                    return
                 segment_url = require_worker_media_url(
                     urljoin(final_manifest_url, segment.uri),
-                    resolver=PublicHostResolver(max_hosts=1),
+                    resolver=worker_resolver,
                 )
                 for attempt in range(len(SEGMENT_RETRY_DELAYS) + 1):
                     raise_if_cancelled(cancel_event)
-                    segment_size = 0
+                    if stop_event.is_set():
+                        return
                     received_size = 0
                     try:
-                        segment_digest = hashlib.sha256()
+                        payload = bytearray()
                         segment_request = Request(
                             segment_url,
                             headers=dict(transport_headers),
                         )
-                        with downloader.urlopen(segment_request) as response:
+                        with worker_downloader.urlopen(segment_request) as response:
                             require_worker_media_url(
                                 response.url,
-                                resolver=PublicHostResolver(max_hosts=1),
+                                resolver=worker_resolver,
                             )
                             declared_size = _response_content_length(response)
-                            encrypted_payload = (
-                                bytearray() if segment.key_uri is not None else None
-                            )
-                            with store.open_segment(segment.index) as output:
-                                while True:
-                                    raise_if_cancelled(cancel_event)
-                                    read_size = (
-                                        bandwidth_client.allowance(COPY_CHUNK_BYTES)
-                                        if bandwidth_client is not None
-                                        else COPY_CHUNK_BYTES
+                            while True:
+                                raise_if_cancelled(cancel_event)
+                                if stop_event.is_set():
+                                    return
+                                read_size = next_read_allowance()
+                                chunk = response.read(read_size)
+                                if not chunk:
+                                    break
+                                if not isinstance(chunk, bytes):
+                                    raise WebDownloadWorkerError(
+                                        "media segment response is invalid"
                                     )
-                                    chunk = response.read(read_size)
-                                    if not chunk:
-                                        break
-                                    if not isinstance(chunk, bytes):
-                                        raise WebDownloadWorkerError(
-                                            "media segment response is invalid"
-                                        )
-                                    if len(chunk) > read_size:
-                                        raise WebDownloadWorkerError(
-                                            "media segment response exceeded its read allowance"
-                                        )
+                                if len(chunk) > read_size:
+                                    raise WebDownloadWorkerError(
+                                        "media segment response exceeded its read allowance"
+                                    )
+                                if len(payload) + len(chunk) > MAX_ENCRYPTED_SEGMENT_BYTES:
+                                    raise WebDownloadWorkerError(
+                                        "HLS segment exceeds the maximum safe segment size"
+                                    )
+                                payload.extend(chunk)
+                                received_size += len(chunk)
+                                with state_lock:
                                     if (
-                                        completed_bytes + segment_size + len(chunk)
+                                        completed_bytes + in_flight_bytes + len(chunk)
                                         > max_file_bytes
                                     ):
                                         raise WebDownloadWorkerError(
                                             "media exceeds the configured size limit"
                                         )
-                                    if encrypted_payload is not None:
-                                        if (
-                                            len(encrypted_payload) + len(chunk)
-                                            > MAX_ENCRYPTED_SEGMENT_BYTES
-                                        ):
-                                            raise WebDownloadWorkerError(
-                                                "encrypted HLS segment is too large"
-                                            )
-                                        encrypted_payload.extend(chunk)
-                                    else:
-                                        output.write(chunk)
-                                        segment_digest.update(chunk)
-                                    received_size += len(chunk)
-                                    segment_size += len(chunk)
+                                    in_flight_bytes += len(chunk)
                                     downloaded_this_run += len(chunk)
                                     report_progress(
-                                        completed_bytes + segment_size,
+                                        completed_bytes + in_flight_bytes,
                                         completed_count,
                                         playlist.segment_count,
                                     )
-                                if (
-                                    declared_size is not None
-                                    and received_size != declared_size
-                                ):
-                                    raise MediaSegmentContentLengthMismatch(
-                                        "media segment response length did not match Content-Length"
-                                    )
-                                if encrypted_payload is not None:
-                                    key = encryption_key(str(segment.key_uri))
-                                    iv = segment.key_iv or (
-                                        playlist.media_sequence + segment.index
-                                    ).to_bytes(16, "big")
-                                    clear = _decrypt_hls_aes128(
-                                        bytes(encrypted_payload), key, iv
-                                    )
-                                    output.write(clear)
-                                    segment_digest.update(clear)
-                                    segment_size = len(clear)
+                            if (
+                                declared_size is not None
+                                and received_size != declared_size
+                            ):
+                                raise MediaSegmentContentLengthMismatch(
+                                    "media segment response length did not match Content-Length"
+                                )
                         raise_if_cancelled(cancel_event)
+                        if stop_event.is_set():
+                            return
+                        if segment.key_uri is not None:
+                            key = encryption_key(
+                                str(segment.key_uri),
+                                worker_downloader,
+                                worker_resolver,
+                            )
+                            iv = segment.key_iv or (
+                                playlist.media_sequence + segment.index
+                            ).to_bytes(16, "big")
+                            clear_bytes = _decrypt_hls_aes128(bytes(payload), key, iv)
+                        else:
+                            clear_bytes = bytes(payload)
+                        segment_size = len(clear_bytes)
                         if segment_size <= 0:
                             raise WebDownloadWorkerError(
                                 "media segment download produced no data"
                             )
-                        store.commit_segment(
-                            segment.index,
-                            size=segment_size,
-                            sha256=segment_digest.hexdigest(),
-                        )
-                        persist_checkpoint_progress()
+                        digest_hex = hashlib.sha256(clear_bytes).hexdigest()
+                        with store_lock:
+                            raise_if_cancelled(cancel_event)
+                            if stop_event.is_set():
+                                return
+                            try:
+                                with store.open_segment(segment.index) as output:
+                                    output.write(clear_bytes)
+                                store.commit_segment(
+                                    segment.index,
+                                    size=segment_size,
+                                    sha256=digest_hex,
+                                )
+                                persist_checkpoint_progress()
+                            except BaseException:
+                                store.discard_part(segment.index)
+                                raise
+                            with state_lock:
+                                in_flight_bytes = max(0, in_flight_bytes - received_size)
+                                received_size = 0
+                                completed_bytes = store.completed_bytes
+                                completed_count = store.completed_count
+                                if completed_bytes > max_file_bytes:
+                                    raise WebDownloadWorkerError(
+                                        "media exceeds the configured size limit"
+                                    )
+                                report_progress(
+                                    completed_bytes + in_flight_bytes,
+                                    completed_count,
+                                    playlist.segment_count,
+                                )
                     except BaseException as exc:
-                        store.discard_part(segment.index)
-                        downloaded_this_run = max(
-                            0,
-                            downloaded_this_run - segment_size,
-                        )
-                        if segment_size > 0:
-                            persist_checkpoint_progress(force=True)
-                            completed_bytes = store.completed_bytes
-                            completed_count = store.completed_count
-                            report_progress(
-                                completed_bytes,
-                                completed_count,
-                                playlist.segment_count,
-                                force=True,
-                                checkpoint_reconcile=True,
-                            )
+                        if received_size > 0:
+                            with state_lock:
+                                in_flight_bytes = max(0, in_flight_bytes - received_size)
+                                downloaded_this_run = max(
+                                    0, downloaded_this_run - received_size
+                                )
+                            received_size = 0
                         if isinstance(exc, WebDownloadWorkerCancelled):
                             raise
+                        if stop_event.is_set():
+                            return
                         if isinstance(exc, MediaSegmentContentLengthMismatch):
                             if attempt >= len(SEGMENT_RETRY_DELAYS):
-                                raise WebDownloadWorkerTransientTransportError(
-                                    store.completed_bytes,
-                                    store.completed_count,
-                                    checkpoint_reset=checkpoint_reset_pending,
-                                ) from exc
+                                with store_lock:
+                                    persist_checkpoint_progress(force=True)
+                                    raise WebDownloadWorkerTransientTransportError(
+                                        store.completed_bytes,
+                                        store.completed_count,
+                                        checkpoint_reset=checkpoint_reset_pending,
+                                    ) from exc
                             close_media_transport_error(exc)
-                            if cancel_event.wait(SEGMENT_RETRY_DELAYS[attempt]):
+                            if wait_backoff(SEGMENT_RETRY_DELAYS[attempt]):
                                 raise_if_cancelled(cancel_event)
+                                return
                             continue
                         disposition = classify_media_transport_error(exc)
                         if disposition is MediaTransportDisposition.FATAL:
@@ -441,17 +504,73 @@ def download_manifest(
                         ):
                             raise
                         close_media_transport_error(exc)
-                        if cancel_event.wait(SEGMENT_RETRY_DELAYS[attempt]):
+                        if wait_backoff(SEGMENT_RETRY_DELAYS[attempt]):
                             raise_if_cancelled(cancel_event)
+                            return
                     else:
                         break
-                completed_bytes = store.completed_bytes
-                completed_count = store.completed_count
-                report_progress(
-                    completed_bytes,
-                    completed_count,
-                    playlist.segment_count,
-                )
+                    finally:
+                        if received_size > 0:
+                            with state_lock:
+                                in_flight_bytes = max(0, in_flight_bytes - received_size)
+                                downloaded_this_run = max(
+                                    0, downloaded_this_run - received_size
+                                )
+
+            pending_segments = [
+                segment
+                for segment in playlist.segments
+                if not store.is_completed(segment.index)
+            ]
+            concurrency = min(_hls_segment_concurrency(), max(1, len(pending_segments)))
+            if concurrency <= 1:
+                main_resolver = PublicHostResolver(max_hosts=16)
+                for segment in pending_segments:
+                    download_one_segment(segment, downloader, main_resolver)
+            else:
+                segment_iter = iter(pending_segments)
+                iter_lock = threading.Lock()
+
+                def worker_loop() -> None:
+                    nonlocal first_error
+                    worker_resolver = PublicHostResolver(max_hosts=16)
+                    try:
+                        with safe_youtube_dl(options) as worker_downloader:
+                            while not should_stop():
+                                with iter_lock:
+                                    segment = next(segment_iter, None)
+                                if segment is None:
+                                    return
+                                download_one_segment(
+                                    segment,
+                                    worker_downloader,
+                                    worker_resolver,
+                                )
+                    except BaseException as exc:
+                        with state_lock:
+                            if first_error is None:
+                                first_error = exc
+                        stop_event.set()
+
+                threads: list[threading.Thread] = []
+                for idx in range(concurrency):
+                    ctx = contextvars.copy_context()
+                    thread = threading.Thread(
+                        target=ctx.run,
+                        args=(worker_loop,),
+                        name=f"hls-seg-{idx}",
+                        daemon=True,
+                    )
+                    thread.start()
+                    threads.append(thread)
+                for thread in threads:
+                    thread.join()
+
+                raise_if_cancelled(cancel_event)
+                if first_error is not None:
+                    with store_lock:
+                        persist_checkpoint_progress(force=True)
+                    raise first_error
 
             transport_size = store.completed_bytes
             if transport_size > max_file_bytes:
