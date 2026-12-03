@@ -20,6 +20,7 @@ from .bandwidth import (
     BandwidthClientConfig,
     bandwidth_config_from_payload,
 )
+from .jobs import CONCRETE_WEB_DOWNLOAD_PROVIDERS
 from .media import SafeMediaError, media_provider_scope, require_allowed_media_url
 from .policy import LEGACY_EXISTING_POLICY, ExistingPolicy, validate_existing_policy
 from .quality import QualityHeightError, validate_quality_height
@@ -81,7 +82,7 @@ class WorkerTask:
         )
         if provider == "auto" and payload.get("manifest_url") in (None, ""):
             provider = "missav"
-        if provider not in {"missav", "jable", "av123"}:
+        if provider not in CONCRETE_WEB_DOWNLOAD_PROVIDERS:
             raise WebDownloadWorkerError("invalid worker provider")
         if provider != "missav" and payload.get("manifest_url") in (None, ""):
             raise WebDownloadWorkerError("catalog providers require a verified media manifest")

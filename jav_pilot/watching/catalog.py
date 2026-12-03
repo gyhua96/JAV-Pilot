@@ -10,7 +10,7 @@ from urllib.parse import quote, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
-from ..config.settings import BUILTIN_WEB_DOWNLOAD_SITE_IDS, load_settings, site_has_capability
+from ..config.settings import BUILTIN_WEB_RESOURCE_SITE_IDS, load_settings, site_has_capability
 from ..core.catalog_code import canonical_catalog_code, normalize_catalog_code
 from ..net.challenges import is_challenge
 from ..web_download.providers import (
@@ -18,7 +18,7 @@ from ..web_download.providers import (
     _extract_missav_manifest, _origin, _safe_origin, _session,
 )
 
-PROVIDERS = BUILTIN_WEB_DOWNLOAD_SITE_IDS
+PROVIDERS = BUILTIN_WEB_RESOURCE_SITE_IDS
 _RECOMMENDATION_VISITOR = str(uuid.uuid4())
 _CODE = re.compile(r"(?<![a-z0-9])(?:fc2[-_ ]*(?:ppv[-_ ]*)?\d{2,9}|[a-z]{2,12}[-_]\d{2,8})(?![a-z0-9])", re.I)
 _EDITION_SUFFIX = re.compile(r"(?:-(?:chinese-subtitle|english-subtitle|uncensored(?:-leak(?:ed)?)?|leak))+$", re.I)

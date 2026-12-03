@@ -80,9 +80,13 @@ const eventStatusLabels: Record<string, string> = {
 }
 
 const siteLabels: Record<string, string> = {
+  av123: '123AV',
+  hohoj: 'HohoJ',
   jable: 'JableTV',
   javbus: 'JavBus',
   javdb: 'JavDB',
+  kanav: 'KanAV',
+  memo: 'Memo',
   missav: 'MissAV',
   supjav: 'SupJav',
 }

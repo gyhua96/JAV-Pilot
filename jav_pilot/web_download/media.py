@@ -59,13 +59,19 @@ class MediaTransportDisposition(Enum):
     FATAL = "fatal"
 
 
+_DYNAMIC_MEDIA_HOST_PROVIDERS = frozenset({"av123", "hohoj", "memo", "kanav"})
+_ALLOWED_MEDIA_PROVIDERS = frozenset({"missav", "jable", *_DYNAMIC_MEDIA_HOST_PROVIDERS})
+
+
 @contextmanager
 def media_provider_scope(provider: object, *, allowed_hosts: tuple[str, ...] = ()):
     clean = str(provider or "").strip().lower()
-    if clean not in {"missav", "jable", "av123"}:
+    if clean not in _ALLOWED_MEDIA_PROVIDERS:
         raise SafeMediaError("media provider was rejected")
     token = _ACTIVE_MEDIA_PROVIDER.set(clean)
-    hosts_token = _SESSION_MEDIA_HOSTS.set(allowed_hosts if clean in {'av123'} else ())
+    hosts_token = _SESSION_MEDIA_HOSTS.set(
+        allowed_hosts if clean in _DYNAMIC_MEDIA_HOST_PROVIDERS else ()
+    )
     try:
         yield
     finally:
@@ -278,7 +284,10 @@ def require_allowed_media_url(
     elif provider == "jable":
         allowed_host = hostname == "mushroomtrack.com" or hostname.endswith(".mushroomtrack.com")
     else:
-        allowed_host = provider == "av123" and hostname in _SESSION_MEDIA_HOSTS.get()
+        allowed_host = (
+            provider in _DYNAMIC_MEDIA_HOST_PROVIDERS
+            and hostname in _SESSION_MEDIA_HOSTS.get()
+        )
     if (
         parsed.scheme != "https"
         or not allowed_host
@@ -405,7 +414,7 @@ def validate_native_hls_manifest(
     try:
         playlist = parse_media_playlist(
             manifest,
-            allow_aes128=_ACTIVE_MEDIA_PROVIDER.get() == "jable",
+            allow_aes128=_ACTIVE_MEDIA_PROVIDER.get() in {"jable", "hohoj", "memo", "kanav"},
         )
     except ValueError as exc:
         raise SafeMediaError(str(exc)) from exc

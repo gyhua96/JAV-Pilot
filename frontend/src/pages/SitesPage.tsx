@@ -29,7 +29,8 @@ import type {
 } from '../types'
 import { t } from '../lib/i18n'
 
-const BUILTIN_WEB_SITE_IDS = ['jable', 'missav', 'av123'] as const
+const BUILTIN_WEB_RESOURCE_SITE_IDS = ['jable', 'missav', 'av123'] as const
+const BUILTIN_WEB_DOWNLOAD_SITE_IDS = ['jable', 'missav', 'av123', 'hohoj', 'memo', 'kanav'] as const
 const BUILTIN_SUBTITLE_SITE_IDS = ['xunlei', 'subtitlecat'] as const
 const DEFAULT_METADATA_SEARCH_PRIORITY = ['javbus', 'javdb', 'fc2'] as const
 const DEFAULT_METADATA_SCRAPER_PRIORITY = ['javbus', 'javdb', 'fc2'] as const
@@ -60,6 +61,9 @@ const DIAGNOSTIC_SITES: Array<{ id: SiteDiagnosticSite; label: string; stages: S
   { id: 'jable', label: 'JableTV', stages: ['configuration', 'dns', 'connection', 'search', 'detail', 'manifest'] },
   { id: 'missav', label: 'MissAV', stages: ['configuration', 'dns', 'connection', 'quality', 'manifest'] },
   { id: 'av123', label: '123AV', stages: ['configuration', 'dns', 'connection', 'search', 'detail', 'manifest'] },
+  { id: 'hohoj', label: 'HohoJ', stages: ['configuration', 'dns', 'connection', 'detail', 'manifest'] },
+  { id: 'memo', label: 'Memo', stages: ['configuration', 'dns', 'connection', 'detail', 'manifest'] },
+  { id: 'kanav', label: 'KanAV', stages: ['configuration', 'dns', 'connection', 'detail', 'manifest'] },
   { id: 'xunlei', label: t('迅雷字幕'), stages: ['configuration', 'dns', 'connection', 'search'] },
   { id: 'subtitlecat', label: 'SubtitleCat', stages: ['configuration', 'dns', 'connection', 'search'] },
 ]
@@ -137,7 +141,7 @@ function createFilter(index: number): SiteFilter {
 }
 
 function isBuiltInWebSite(site: SiteSettings | undefined): boolean {
-  return Boolean(site && BUILTIN_WEB_SITE_IDS.includes(site.id as typeof BUILTIN_WEB_SITE_IDS[number]) && site.parser_profile === site.id)
+  return Boolean(site && BUILTIN_WEB_DOWNLOAD_SITE_IDS.includes(site.id as typeof BUILTIN_WEB_DOWNLOAD_SITE_IDS[number]) && site.parser_profile === site.id)
 }
 
 function isBuiltInSubtitleSite(site: SiteSettings | undefined): boolean {
@@ -338,14 +342,14 @@ export function SitesPage() {
   )
   const webResourceSites = useMemo(
     () => draft?.sites.filter(
-      (site) => BUILTIN_WEB_SITE_IDS.includes(site.id as typeof BUILTIN_WEB_SITE_IDS[number])
+      (site) => BUILTIN_WEB_RESOURCE_SITE_IDS.includes(site.id as typeof BUILTIN_WEB_RESOURCE_SITE_IDS[number])
         && site.capabilities.includes('resource_search'),
     ) ?? [],
     [draft],
   )
   const webDownloadSites = useMemo(
     () => draft?.sites.filter(
-      (site) => BUILTIN_WEB_SITE_IDS.includes(site.id as typeof BUILTIN_WEB_SITE_IDS[number])
+      (site) => BUILTIN_WEB_DOWNLOAD_SITE_IDS.includes(site.id as typeof BUILTIN_WEB_DOWNLOAD_SITE_IDS[number])
         && site.capabilities.includes('web_download'),
     ) ?? [],
     [draft],
@@ -358,12 +362,12 @@ export function SitesPage() {
   const webResourcePriority = orderedSitePriority(
     draft?.web_resource_search_provider_priority,
     webResourceSites,
-    BUILTIN_WEB_SITE_IDS,
+    BUILTIN_WEB_RESOURCE_SITE_IDS,
   )
   const webDownloadPriority = orderedSitePriority(
     draft?.web_download_provider_priority,
     webDownloadSites,
-    BUILTIN_WEB_SITE_IDS,
+    BUILTIN_WEB_DOWNLOAD_SITE_IDS,
   )
   const metadataScraperPriority = orderedSitePriority(
     draft?.metadata_scraper_site_priority,
@@ -542,7 +546,7 @@ export function SitesPage() {
               index,
               siteId,
               webResourceSites,
-              BUILTIN_WEB_SITE_IDS,
+              BUILTIN_WEB_RESOURCE_SITE_IDS,
             )}
           />
           <PriorityOrderField
@@ -554,7 +558,7 @@ export function SitesPage() {
               index,
               siteId,
               webDownloadSites,
-              BUILTIN_WEB_SITE_IDS,
+              BUILTIN_WEB_DOWNLOAD_SITE_IDS,
             )}
           />
           <PriorityOrderField

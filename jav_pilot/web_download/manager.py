@@ -55,6 +55,7 @@ from .jobs import (
     AUTO_STORAGE_RESERVATIONS,
     CAPTURE_FAILURE_CODES,
     CHECKPOINT_METADATA_ALLOWANCE_BYTES,
+    CONCRETE_WEB_DOWNLOAD_PROVIDERS,
     DISK_LOW_VOLUME_KEYS,
     MAX_CHECKPOINT_ENTRIES,
     PHASE_ORDER,
@@ -1012,7 +1013,7 @@ class WebDownloadManager:
             return self.store.update(job_id, **fields)
         if event_type == "source":
             provider = str(event.get("provider") or "").strip().lower()
-            if provider not in {"missav", "jable", "av123"}:
+            if provider not in CONCRETE_WEB_DOWNLOAD_PROVIDERS:
                 raise WebDownloadRunnerError("download source provider is invalid")
             return self.store.update(job_id, resolved_provider=provider)
         if event_type == "progress":

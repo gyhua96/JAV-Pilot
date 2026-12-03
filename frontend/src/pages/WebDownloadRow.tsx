@@ -24,6 +24,9 @@ function webProviderLabel(provider: WebDownloadJob['provider'] | WebDownloadJob[
   if (provider === 'jable') return 'JableTV'
   if (provider === 'av123') return '123AV'
   if (provider === 'missav') return 'MissAV'
+  if (provider === 'hohoj') return 'HohoJ'
+  if (provider === 'memo') return 'Memo'
+  if (provider === 'kanav') return 'KanAV'
   return provider && provider !== 'auto' ? provider : t('自动选择')
 }
 

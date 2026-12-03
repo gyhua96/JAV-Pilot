@@ -30,6 +30,7 @@ from .source_catalog import (
     SEARCH_PROFILES,
     SUBTITLE_CATALOG,
     WEB_CATALOG,
+    WEB_DOWNLOAD_ONLY_CATALOG,
     additional_sites,
 )
 from .workflow_defaults import (
@@ -43,9 +44,12 @@ SUPPORTED_SEARCH_PROFILES = SEARCH_PROFILES
 RULE_BASED_SEARCH_PROFILES = frozenset({"javbus", "javdb"})
 MISSAV_SITE_ID = "missav"
 JABLE_SITE_ID = "jable"
+HOHOJ_SITE_ID = "hohoj"
+MEMO_SITE_ID = "memo"
+KANAV_SITE_ID = "kanav"
 FC2_SITE_ID = "fc2"
-BUILTIN_WEB_DOWNLOAD_SITE_IDS = tuple(WEB_CATALOG)
-BUILTIN_WEB_RESOURCE_SITE_IDS = BUILTIN_WEB_DOWNLOAD_SITE_IDS
+BUILTIN_WEB_RESOURCE_SITE_IDS = tuple(WEB_CATALOG)
+BUILTIN_WEB_DOWNLOAD_SITE_IDS = (*WEB_CATALOG, *WEB_DOWNLOAD_ONLY_CATALOG)
 DEFAULT_METADATA_SEARCH_SITE_IDS = ("javbus", "javdb", FC2_SITE_ID)
 DEFAULT_METADATA_SCRAPER_SITE_IDS = ("javbus", "javdb", FC2_SITE_ID)
 SITE_DIAGNOSTIC_SITE_IDS = (
@@ -53,7 +57,7 @@ SITE_DIAGNOSTIC_SITE_IDS = (
     "javdb",
     "fc2",
     *METADATA_CATALOG,
-    *BUILTIN_WEB_RESOURCE_SITE_IDS,
+    *BUILTIN_WEB_DOWNLOAD_SITE_IDS,
     *SUBTITLE_CATALOG,
 )
 METADATA_SEARCH_CAPABILITY = "metadata_search"
@@ -86,6 +90,7 @@ WEB_RESOURCE_CAPABILITIES = (
     WEB_DOWNLOAD_CAPABILITY,
     ONLINE_WATCH_CAPABILITY,
 )
+WEB_DOWNLOAD_ONLY_CAPABILITIES = (WEB_DOWNLOAD_CAPABILITY,)
 TORZNAB_REQUIRED_MESSAGE = "启用种子索引前，请填写 Torznab 地址与 API 密钥"
 _BASE_URL_TEMPLATE_FIELD_RE = re.compile(r"(?<!\{)\{base_url\}(?!\})")
 _LEGACY_SEARCH_TEMPLATE_MAX_LENGTH = 500
@@ -240,6 +245,15 @@ DEFAULT_SETTINGS["sites"].append({
     "capabilities": list(WEB_RESOURCE_CAPABILITIES),
     "search": {"url_template": "{base_url}/"}, "filters": [],
 })
+for _site_id, (_site_name, _site_origin) in WEB_DOWNLOAD_ONLY_CATALOG.items():
+    DEFAULT_SETTINGS["sites"].append({
+        "id": _site_id,
+        "name": _site_name,
+        "base_url": _site_origin,
+        "parser_profile": _site_id,
+        "enabled": True,
+        "capabilities": list(WEB_DOWNLOAD_ONLY_CAPABILITIES),
+    })
 DEFAULT_SETTINGS["workflow_defaults"] = copy.deepcopy(DEFAULT_WORKFLOW_DEFAULTS)
 
 _LEGACY_BUILTIN_SEARCH_TEMPLATES: dict[str, set[str]] = {
@@ -531,6 +545,7 @@ def _settings_migrations() -> tuple[JSONMigration, ...]:
         JSONMigration(11, _add_catalog_sources),
         JSONMigration(12, _add_workflow_defaults),
         JSONMigration(13, _add_catalog_sources),
+        JSONMigration(14, _add_catalog_sources),
     )
 
 
@@ -544,7 +559,7 @@ def _add_catalog_sources(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(sites, list):
         raise SettingsError("sites must be a list")
     for site in sites:
-        if (isinstance(site, dict) and site.get("id") in {*WEB_CATALOG, *SUBTITLE_CATALOG}
+        if (isinstance(site, dict) and site.get("id") in {*BUILTIN_WEB_DOWNLOAD_SITE_IDS, *SUBTITLE_CATALOG}
                 and site.get("parser_profile") != site.get("id")):
             raise SettingsError("新增内置来源 ID 与已有自定义站点冲突；原配置已保留，请先调整自定义站点 ID")
     existing = {site.get("id") for site in sites if isinstance(site, dict)}
@@ -1088,7 +1103,7 @@ def _normalize_sites(
         if site_id in seen_ids:
             raise SettingsError(f"duplicate site id: {site_id}")
         seen_ids.add(site_id)
-        if site_id in BUILTIN_WEB_RESOURCE_SITE_IDS:
+        if site_id in BUILTIN_WEB_DOWNLOAD_SITE_IDS:
             normalized.append(
                 _normalize_builtin_web_download_site(
                     site,
@@ -1171,7 +1186,7 @@ def _normalize_sites(
                 }
             )
         normalized.append(_migrate_builtin_site(normalized_site))
-    for builtin_id in BUILTIN_WEB_RESOURCE_SITE_IDS:
+    for builtin_id in BUILTIN_WEB_DOWNLOAD_SITE_IDS:
         if builtin_id in builtin_seen:
             continue
         default = _default_site(builtin_id)
@@ -1228,7 +1243,7 @@ def _normalize_builtin_web_download_site(
     migrate_legacy_base_url: bool = False,
 ) -> dict[str, Any]:
     site_id = _safe_id(site.get("id"))
-    if site_id not in BUILTIN_WEB_RESOURCE_SITE_IDS:
+    if site_id not in BUILTIN_WEB_DOWNLOAD_SITE_IDS:
         raise SettingsError("built-in Web download site is invalid")
     default = _default_site(site_id)
     if default is None:  # pragma: no cover - guarded by the module default.

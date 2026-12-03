@@ -17,6 +17,11 @@ WEB_CATALOG = {
     "missav": ("MissAV", "https://missav.ai"),
     "av123": ("123AV", "https://123av.com"),
 }
+WEB_DOWNLOAD_ONLY_CATALOG = {
+    "hohoj": ("HohoJ", "https://hohoj.tv"),
+    "memo": ("Memo", "https://memojav.com"),
+    "kanav": ("KanAV", "https://kanav.info"),
+}
 SUBTITLE_CATALOG = {
     "xunlei": ("迅雷字幕", "https://api-shoulei-ssl.xunlei.com"),
     "subtitlecat": ("SubtitleCat", "https://www.subtitlecat.com"),

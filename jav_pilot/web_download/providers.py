@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import html
 import math
 import re
@@ -8,7 +9,7 @@ import time
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
@@ -33,7 +34,10 @@ from ..search.resources.models import (
 from ..search.resources.protocol import ResourceSearchWorkerError
 from ..config.settings import (
     BUILTIN_WEB_DOWNLOAD_SITE_IDS,
+    HOHOJ_SITE_ID,
     JABLE_SITE_ID,
+    KANAV_SITE_ID,
+    MEMO_SITE_ID,
     MISSAV_SITE_ID,
     RESOURCE_SEARCH_CAPABILITY,
     WEB_DOWNLOAD_CAPABILITY,
@@ -238,6 +242,33 @@ class PriorityWebDownloadProvider:
                         requested_height=requested_height,
                         quality_strategy=quality_strategy,
                     )
+                if provider_id == HOHOJ_SITE_ID:
+                    return _capture_hohoj(
+                        code,
+                        str(site.get("base_url") or ""),
+                        timeout_seconds=timeout_seconds,
+                        requested_height=requested_height,
+                        quality_strategy=quality_strategy,
+                        cancel_event=cancel_event,
+                    )
+                if provider_id == MEMO_SITE_ID:
+                    return _capture_memo(
+                        code,
+                        str(site.get("base_url") or ""),
+                        timeout_seconds=timeout_seconds,
+                        requested_height=requested_height,
+                        quality_strategy=quality_strategy,
+                        cancel_event=cancel_event,
+                    )
+                if provider_id == KANAV_SITE_ID:
+                    return _capture_kanav(
+                        code,
+                        str(site.get("base_url") or ""),
+                        timeout_seconds=timeout_seconds,
+                        requested_height=requested_height,
+                        quality_strategy=quality_strategy,
+                        cancel_event=cancel_event,
+                    )
             except WebDownloadProviderError as exc:
                 failures.append(exc)
             except Exception as exc:  # sanitized at this provider boundary
@@ -436,6 +467,30 @@ def probe_exact_web_download_provider(
                 code,
                 str(base_url or ""),
                 variant=DEFAULT_WEB_DOWNLOAD_VARIANT,
+                timeout_seconds=timeout_seconds,
+                requested_height=None,
+                quality_strategy="legacy",
+            )
+        if provider_id == HOHOJ_SITE_ID:
+            return _capture_hohoj(
+                code,
+                str(base_url or ""),
+                timeout_seconds=timeout_seconds,
+                requested_height=None,
+                quality_strategy="legacy",
+            )
+        if provider_id == MEMO_SITE_ID:
+            return _capture_memo(
+                code,
+                str(base_url or ""),
+                timeout_seconds=timeout_seconds,
+                requested_height=None,
+                quality_strategy="legacy",
+            )
+        if provider_id == KANAV_SITE_ID:
+            return _capture_kanav(
+                code,
+                str(base_url or ""),
                 timeout_seconds=timeout_seconds,
                 requested_height=None,
                 quality_strategy="legacy",
@@ -1288,6 +1343,336 @@ def _capture_jable(
     )
 
 
+def _capture_hohoj(
+    code: object,
+    base_url: str,
+    *,
+    timeout_seconds: float,
+    requested_height: object | None,
+    quality_strategy: object,
+    cancel_event: threading.Event | None = None,
+) -> ProviderManifest:
+    origin = _safe_origin(base_url, expected_profile=HOHOJ_SITE_ID)
+    host = urlsplit(origin).hostname or ""
+    normalized = normalize_catalog_code(code, max_length=32)
+    if normalized is None:
+        raise WebDownloadProviderNotFound()
+    display_code, wanted = normalized
+    deadline = time.monotonic() + _provider_timeout(timeout_seconds)
+    session = _session()
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise WebDownloadProviderError("Web source discovery was cancelled", code="cancelled")
+    search_url = f"{origin}/search?text={quote(display_code, safe='')}"
+    search_doc = _bounded_page(
+        session,
+        search_url,
+        _provider_timeout(deadline - time.monotonic()),
+        allowed_hosts={host},
+    )
+    video_id = _hohoj_video_id(search_doc, wanted)
+    if not video_id:
+        raise WebDownloadProviderNotFound()
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise WebDownloadProviderError("Web source discovery was cancelled", code="cancelled")
+    page_url = f"{origin}/video?id={video_id}"
+    embed_url = f"{origin}/embed?id={video_id}"
+    embed_doc = _bounded_page(
+        session,
+        embed_url,
+        _provider_timeout(deadline - time.monotonic()),
+        allowed_hosts={host},
+        headers={"Referer": page_url},
+    )
+    match = re.search(r'var\s+videoSrc\s*=\s*["\']([^"\']+)["\']', embed_doc)
+    if match is None:
+        raise WebDownloadProviderNotFound()
+    manifest_url = html.unescape(match.group(1)).strip()
+    return _resolve_dynamic_hls_manifest(
+        provider=HOHOJ_SITE_ID,
+        manifest_url=manifest_url,
+        headers={"Referer": f"{origin}/", "Origin": origin},
+        page_url=page_url,
+        session=session,
+        timeout_seconds=_provider_timeout(deadline - time.monotonic()),
+        requested_height=requested_height,
+        quality_strategy=quality_strategy,
+    )
+
+
+def _capture_memo(
+    code: object,
+    base_url: str,
+    *,
+    timeout_seconds: float,
+    requested_height: object | None,
+    quality_strategy: object,
+    cancel_event: threading.Event | None = None,
+) -> ProviderManifest:
+    origin = _safe_origin(base_url, expected_profile=MEMO_SITE_ID)
+    host = urlsplit(origin).hostname or ""
+    normalized = normalize_catalog_code(code, max_length=32)
+    if normalized is None:
+        raise WebDownloadProviderNotFound()
+    display_code, _ = normalized
+    deadline = time.monotonic() + _provider_timeout(timeout_seconds)
+    session = _session()
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise WebDownloadProviderError("Web source discovery was cancelled", code="cancelled")
+    info_url = (
+        f"{origin}/hls/get_video_info.php"
+        f"?id={quote(display_code, safe='')}&sig=NTg1NTczNg&sts=7264825"
+    )
+    body = _bounded_page(
+        session,
+        info_url,
+        _provider_timeout(deadline - time.monotonic()),
+        allowed_hosts={host},
+        headers={"Referer": origin},
+    )
+    manifest_url = _memo_manifest_url(body)
+    if not manifest_url:
+        raise WebDownloadProviderNotFound()
+    return _resolve_dynamic_hls_manifest(
+        provider=MEMO_SITE_ID,
+        manifest_url=manifest_url,
+        headers={"Referer": f"{origin}/", "Origin": origin},
+        page_url=f"{origin}/",
+        session=session,
+        timeout_seconds=_provider_timeout(deadline - time.monotonic()),
+        requested_height=requested_height,
+        quality_strategy=quality_strategy,
+    )
+
+
+def _capture_kanav(
+    code: object,
+    base_url: str,
+    *,
+    timeout_seconds: float,
+    requested_height: object | None,
+    quality_strategy: object,
+    cancel_event: threading.Event | None = None,
+) -> ProviderManifest:
+    origin = _safe_origin(base_url, expected_profile=KANAV_SITE_ID)
+    host = urlsplit(origin).hostname or ""
+    normalized = normalize_catalog_code(code, max_length=32)
+    if normalized is None:
+        raise WebDownloadProviderNotFound()
+    display_code, wanted = normalized
+    deadline = time.monotonic() + _provider_timeout(timeout_seconds)
+    session = _session()
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise WebDownloadProviderError("Web source discovery was cancelled", code="cancelled")
+    search_url = f"{origin}/index.php/vod/search.html?wd={quote(display_code, safe='')}&by=time_add"
+    search_doc = _bounded_page(
+        session,
+        search_url,
+        _provider_timeout(deadline - time.monotonic()),
+        allowed_hosts={host},
+    )
+    play_url = _kanav_play_url(search_doc, origin, wanted)
+    if not play_url:
+        raise WebDownloadProviderNotFound()
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise WebDownloadProviderError("Web source discovery was cancelled", code="cancelled")
+    play_doc = _bounded_page(
+        session,
+        play_url,
+        _provider_timeout(deadline - time.monotonic()),
+        allowed_hosts={host},
+        headers={"Referer": search_url},
+    )
+    manifest_url = _kanav_manifest_url(play_doc)
+    if not manifest_url:
+        raise WebDownloadProviderNotFound()
+    return _resolve_dynamic_hls_manifest(
+        provider=KANAV_SITE_ID,
+        manifest_url=manifest_url,
+        headers={"Referer": play_url, "Origin": origin},
+        page_url=play_url,
+        session=session,
+        timeout_seconds=_provider_timeout(deadline - time.monotonic()),
+        requested_height=requested_height,
+        quality_strategy=quality_strategy,
+    )
+
+
+def _hohoj_video_id(document: str, wanted: str) -> str | None:
+    soup = BeautifulSoup(document, "html.parser")
+    for anchor in soup.select("a[href]"):
+        href = str(anchor.get("href") or "")
+        match = re.search(r"[?&]id=(\d+)", href)
+        if match is None:
+            continue
+        context = " ".join(
+            part
+            for part in (
+                str(anchor.get("title") or ""),
+                anchor.get_text(" ", strip=True),
+                anchor.parent.get_text(" ", strip=True) if anchor.parent else "",
+            )
+            if part
+        )
+        if wanted in _catalog_codes_in_text(context):
+            return match.group(1)
+    if wanted in _catalog_codes_in_text(document):
+        fallback = re.search(r"[?&]id=(\d+)", document)
+        if fallback is not None:
+            return fallback.group(1)
+    return None
+
+
+def _memo_manifest_url(document: str) -> str | None:
+    encoded = re.search(r'"url"\s*:\s*"(https?%3A%2F%2F[^"]+)"', document, re.IGNORECASE)
+    if encoded is not None:
+        decoded = unquote(encoded.group(1)).strip()
+        if decoded:
+            return decoded
+    plain = re.search(r'"url"\s*:\s*"(https?:\\?/\\?/[^"]+)"', document, re.IGNORECASE)
+    if plain is not None:
+        return plain.group(1).replace("\\/", "/").strip()
+    return None
+
+
+def _kanav_play_url(document: str, origin: str, wanted: str) -> str | None:
+    soup = BeautifulSoup(document, "html.parser")
+    play_re = re.compile(r"^/index\.php/vod/play[^\"']*\.html$")
+    for anchor in soup.select("a[href]"):
+        href = str(anchor.get("href") or "").strip()
+        if not play_re.match(href):
+            continue
+        context = " ".join(
+            part
+            for part in (
+                str(anchor.get("title") or ""),
+                anchor.get_text(" ", strip=True),
+                anchor.parent.get_text(" ", strip=True) if anchor.parent else "",
+            )
+            if part
+        )
+        if wanted in _catalog_codes_in_text(context):
+            target = urljoin(origin, href)
+            if _origin(target) == origin:
+                return target
+    if wanted in _catalog_codes_in_text(document):
+        fallback = re.search(r'href="(/index\.php/vod/play[^"]*\.html)"', document)
+        if fallback is not None:
+            target = urljoin(origin, fallback.group(1))
+            if _origin(target) == origin:
+                return target
+    return None
+
+
+def _kanav_manifest_url(document: str) -> str | None:
+    for match in re.finditer(r'"url"\s*:\s*"([A-Za-z0-9+/=]+)"', document):
+        encoded = match.group(1)
+        if len(encoded) < 8:
+            continue
+        try:
+            padded = encoded + "=" * (-len(encoded) % 4)
+            decoded = unquote(base64.b64decode(padded, validate=True).decode("utf-8")).strip()
+        except Exception:
+            continue
+        if decoded.startswith("https://"):
+            return decoded
+    plain = re.search(r'"url"\s*:\s*"(https:\\?/\\?/[^"]+\.m3u8[^"]*)"', document, re.IGNORECASE)
+    if plain is not None:
+        return plain.group(1).replace("\\/", "/").strip()
+    return None
+
+
+def _require_public_https_media_host(url: str, provider: str) -> str:
+    parsed = urlsplit(str(url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme != "https"
+        or not host
+        or parsed.port not in {None, 443}
+        or parsed.username is not None
+        or parsed.password is not None
+        or not PublicHostResolver(max_hosts=1).is_public(host)
+    ):
+        raise WebDownloadProviderError(
+            f"{_provider_label(provider)} media host was rejected",
+            code="host_policy",
+        )
+    return host
+
+
+def _resolve_dynamic_hls_manifest(
+    *,
+    provider: str,
+    manifest_url: str,
+    headers: dict[str, str],
+    page_url: str,
+    session: object,
+    timeout_seconds: float,
+    requested_height: object | None,
+    quality_strategy: object,
+) -> ProviderManifest:
+    media_host = _require_public_https_media_host(manifest_url, provider)
+    playlist = _bounded_get(
+        session,
+        manifest_url,
+        timeout_seconds,
+        allowed_hosts={media_host},
+        headers=headers,
+        max_bytes=MAX_MANIFEST_BYTES,
+    )
+    allowed_hosts: list[str] = [media_host]
+    if "#EXT-X-STREAM-INF" in playlist.upper():
+        manifest_url, selected_height = _select_media_playlist(
+            manifest_url,
+            playlist,
+            requested_height=requested_height,
+            quality_strategy=quality_strategy,
+        )
+        selected_host = _require_public_https_media_host(manifest_url, provider)
+        if selected_host not in allowed_hosts:
+            allowed_hosts.append(selected_host)
+    else:
+        if requested_height is not None and str(quality_strategy) == "selected":
+            raise WebDownloadProviderNotFound("Requested quality is unavailable")
+        selected_height = None
+        resolver = PublicHostResolver(max_hosts=8)
+        for raw_line in playlist.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            candidates: list[str] = []
+            if not line.startswith("#"):
+                candidates.append(urljoin(manifest_url, line))
+            else:
+                candidates.extend(
+                    urljoin(manifest_url, m.group(1))
+                    for m in re.finditer(r'URI="([^"\r\n]+)"', line)
+                )
+            for candidate in candidates:
+                parsed = urlsplit(candidate)
+                candidate_host = (parsed.hostname or "").lower()
+                if (
+                    parsed.scheme == "https"
+                    and candidate_host
+                    and candidate_host not in allowed_hosts
+                    and parsed.port in {None, 443}
+                    and resolver.is_public(candidate_host)
+                ):
+                    allowed_hosts.append(candidate_host)
+    return ProviderManifest(
+        provider=provider,
+        url=manifest_url,
+        headers=headers,
+        page_url=page_url,
+        selected_height=selected_height,
+        allowed_media_hosts=tuple(allowed_hosts),
+    )
+
+
 def _session(*, impersonate: str = "chrome"):
     try:
         from curl_cffi import requests
@@ -1600,4 +1985,7 @@ def _provider_label(provider: str) -> str:
         MISSAV_SITE_ID: "MissAV",
         JABLE_SITE_ID: "JableTV",
         "av123": "123AV",
+        HOHOJ_SITE_ID: "HohoJ",
+        MEMO_SITE_ID: "Memo",
+        KANAV_SITE_ID: "KanAV",
     }.get(provider, "Web")

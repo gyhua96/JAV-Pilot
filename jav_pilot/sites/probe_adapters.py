@@ -17,7 +17,12 @@ from ..net.site_fetch import fetch_site_text
 from ..core.models import SearchBounds, SearchResult
 from ..net.network_guard import PublicHostResolver
 from ..config.settings import site_by_id
-from ..config.source_catalog import METADATA_CATALOG, SUBTITLE_CATALOG, WEB_CATALOG
+from ..config.source_catalog import (
+    METADATA_CATALOG,
+    SUBTITLE_CATALOG,
+    WEB_CATALOG,
+    WEB_DOWNLOAD_ONLY_CATALOG,
+)
 from ..subtitles.providers import build_providers
 from ..subtitles.providers.base import ProviderError
 from ..search.engine import default_indexers
@@ -223,7 +228,14 @@ class _WebDownloadSiteProbe(_ConfiguredProbe):
             return
         if stage == "connection":
             self.dns()
-            self._captured_search_page(timeout_seconds=30.0)
+            if self.site_id in WEB_DOWNLOAD_ONLY_CATALOG:
+                try:
+                    self._exact_manifest()
+                except SiteDiagnosticError as exc:
+                    if exc.error_code != "code_mismatch":
+                        raise
+            else:
+                self._captured_search_page(timeout_seconds=30.0)
             return
         if stage == "search":
             self._validate_search_page()
@@ -400,11 +412,19 @@ def build_site_probe_adapters(
                 probe.stage,
             )
         )
-    for site_id in WEB_CATALOG:
+    for site_id in (*WEB_CATALOG, *WEB_DOWNLOAD_ONLY_CATALOG):
         code = codes.for_site(site_id)
         probe = _WebDownloadSiteProbe(site_id, code, settings)
         if site_id == "missav":
             stages = ("configuration", "dns", "connection", "quality", "manifest")
+        elif site_id in WEB_DOWNLOAD_ONLY_CATALOG:
+            stages = (
+                "configuration",
+                "dns",
+                "connection",
+                "detail",
+                "manifest",
+            )
         else:
             stages = (
                 "configuration",

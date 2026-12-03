@@ -116,7 +116,7 @@ export interface SiteSettings {
   }
 }
 
-export type SiteDiagnosticSite = 'javbus' | 'javdb' | 'fc2' | 'fanza' | 'mgs' | 'avbase' | 'fc2db' | 'jable' | 'missav' | 'av123' | 'xunlei' | 'subtitlecat'
+export type SiteDiagnosticSite = 'javbus' | 'javdb' | 'fc2' | 'fanza' | 'mgs' | 'avbase' | 'fc2db' | 'jable' | 'missav' | 'av123' | 'hohoj' | 'memo' | 'kanav' | 'xunlei' | 'subtitlecat'
 
 export type SiteDiagnosticStage =
   | 'configuration'
@@ -267,7 +267,7 @@ export interface AppSettings {
   detail_default_site_id?: string
   metadata_search_site_priority?: string[]
   web_resource_search_provider_priority?: Array<'jable' | 'missav' | 'av123'>
-  web_download_provider_priority?: Array<'jable' | 'missav' | 'av123'>
+  web_download_provider_priority?: Array<'jable' | 'missav' | 'av123' | 'hohoj' | 'memo' | 'kanav'>
   metadata_scraper_site_priority?: string[]
   sites: SiteSettings[]
   organizer: {
@@ -864,7 +864,7 @@ export interface DownloadReplacement {
   magnet_count: number
   magnets?: WorkMagnet[]
   web_status: 'pending' | 'available' | 'not_found' | 'unavailable'
-  web_provider_ids: Array<'missav' | 'jable' | 'av123' | string>
+  web_provider_ids: Array<'missav' | 'jable' | 'av123' | 'hohoj' | 'memo' | 'kanav' | string>
   web_variant: WebDownloadVariant | null
   magnet_error_code: string | null
   web_error_code: string | null
