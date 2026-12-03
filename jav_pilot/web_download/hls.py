@@ -345,11 +345,12 @@ def download_manifest(
                     return bandwidth_client.allowance(COPY_CHUNK_BYTES)
 
             def download_one_segment(
+                pos: int,
                 segment: object,
                 worker_downloader: object,
                 worker_resolver: PublicHostResolver,
             ) -> None:
-                nonlocal completed_bytes, completed_count, downloaded_this_run, in_flight_bytes
+                nonlocal completed_bytes, completed_count, downloaded_this_run, in_flight_bytes, next_commit_pos
                 raise_if_cancelled(cancel_event)
                 if stop_event.is_set():
                     return
@@ -439,36 +440,53 @@ def download_manifest(
                                 "media segment download produced no data"
                             )
                         digest_hex = hashlib.sha256(clear_bytes).hexdigest()
-                        with store_lock:
+                        with window_cond:
                             raise_if_cancelled(cancel_event)
                             if stop_event.is_set():
                                 return
-                            try:
-                                with store.open_segment(segment.index) as output:
-                                    output.write(clear_bytes)
-                                store.commit_segment(
-                                    segment.index,
-                                    size=segment_size,
-                                    sha256=digest_hex,
+                            ready_segments[pos] = (
+                                segment.index,
+                                clear_bytes,
+                                digest_hex,
+                                received_size,
+                            )
+                            received_size = 0
+                            while next_commit_pos in ready_segments:
+                                raise_if_cancelled(cancel_event)
+                                if stop_event.is_set():
+                                    return
+                                seg_idx, seg_bytes, seg_digest, seg_received = (
+                                    ready_segments.pop(next_commit_pos)
                                 )
-                                persist_checkpoint_progress()
-                            except BaseException:
-                                store.discard_part(segment.index)
-                                raise
-                            with state_lock:
-                                in_flight_bytes = max(0, in_flight_bytes - received_size)
-                                received_size = 0
-                                completed_bytes = store.completed_bytes
-                                completed_count = store.completed_count
-                                if completed_bytes > max_file_bytes:
-                                    raise WebDownloadWorkerError(
-                                        "media exceeds the configured size limit"
+                                try:
+                                    with store.open_segment(seg_idx) as output:
+                                        output.write(seg_bytes)
+                                    store.commit_segment(
+                                        seg_idx,
+                                        size=len(seg_bytes),
+                                        sha256=seg_digest,
                                     )
-                                report_progress(
-                                    completed_bytes + in_flight_bytes,
-                                    completed_count,
-                                    playlist.segment_count,
-                                )
+                                    persist_checkpoint_progress()
+                                except BaseException:
+                                    store.discard_part(seg_idx)
+                                    raise
+                                next_commit_pos += 1
+                                with state_lock:
+                                    in_flight_bytes = max(
+                                        0, in_flight_bytes - seg_received
+                                    )
+                                    completed_bytes = store.completed_bytes
+                                    completed_count = store.completed_count
+                                    if completed_bytes > max_file_bytes:
+                                        raise WebDownloadWorkerError(
+                                            "media exceeds the configured size limit"
+                                        )
+                                    report_progress(
+                                        completed_bytes + in_flight_bytes,
+                                        completed_count,
+                                        playlist.segment_count,
+                                    )
+                            window_cond.notify_all()
                     except BaseException as exc:
                         if received_size > 0:
                             with state_lock:
@@ -523,25 +541,41 @@ def download_manifest(
                 if not store.is_completed(segment.index)
             ]
             concurrency = min(_hls_segment_concurrency(), max(1, len(pending_segments)))
+            window_cond = threading.Condition(store_lock)
+            ready_segments: dict[int, tuple[int, bytes, str, int]] = {}
+            next_fetch_pos = 0
+            next_commit_pos = 0
+            window_size = max(concurrency * 2, 16)
+
             if concurrency <= 1:
                 main_resolver = PublicHostResolver(max_hosts=16)
-                for segment in pending_segments:
-                    download_one_segment(segment, downloader, main_resolver)
+                for pos, segment in enumerate(pending_segments):
+                    download_one_segment(pos, segment, downloader, main_resolver)
             else:
-                segment_iter = iter(pending_segments)
-                iter_lock = threading.Lock()
-
                 def worker_loop() -> None:
-                    nonlocal first_error
+                    nonlocal first_error, next_fetch_pos
                     worker_resolver = PublicHostResolver(max_hosts=16)
                     try:
                         with safe_youtube_dl(options) as worker_downloader:
                             while not should_stop():
-                                with iter_lock:
-                                    segment = next(segment_iter, None)
-                                if segment is None:
-                                    return
+                                with window_cond:
+                                    while (
+                                        not should_stop()
+                                        and next_fetch_pos < len(pending_segments)
+                                        and next_fetch_pos - next_commit_pos
+                                        >= window_size
+                                    ):
+                                        window_cond.wait(timeout=0.1)
+                                    if (
+                                        should_stop()
+                                        or next_fetch_pos >= len(pending_segments)
+                                    ):
+                                        return
+                                    pos = next_fetch_pos
+                                    segment = pending_segments[pos]
+                                    next_fetch_pos += 1
                                 download_one_segment(
+                                    pos,
                                     segment,
                                     worker_downloader,
                                     worker_resolver,
@@ -551,6 +585,8 @@ def download_manifest(
                             if first_error is None:
                                 first_error = exc
                         stop_event.set()
+                        with window_cond:
+                            window_cond.notify_all()
 
                 threads: list[threading.Thread] = []
                 for idx in range(concurrency):
