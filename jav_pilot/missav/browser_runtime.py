@@ -182,10 +182,8 @@ class PlaywrightMissavDriver:
                     media_gate=self._media_gate or media_gate,
                 ),
             )
-            route_web_socket = getattr(context, "route_web_socket", None)
-            if not callable(route_web_socket):
-                raise RuntimeError("MissAV WebSocket routing is unavailable")
-            route_web_socket("**/*", missav_routing.deny_routed_web_socket)
+            # TEMP CPU diagnostic: do not register the synchronous universal
+            # WebSocket close callback. It is suspected of a reconnect loop.
 
             pages = list(getattr(context, "pages", ()) or ())
             page = pages[0] if pages else context.new_page()
