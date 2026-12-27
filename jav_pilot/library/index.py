@@ -264,10 +264,11 @@ class MediaLibraryIndex:
                     )
                 )
                 self.store.rebuild_entries(generation_id)
-                self.store.copy_missing_tombstones(
-                    None if identity_changed else base_generation,
-                    generation_id,
-                )
+                if not force_full:
+                    self.store.copy_missing_tombstones(
+                        None if identity_changed else base_generation,
+                        generation_id,
+                    )
             else:
                 for relative in minimal_subtrees(deleted_directories):
                     affected.update(self.store.remove_subtree(generation_id, relative))
@@ -289,13 +290,22 @@ class MediaLibraryIndex:
                         is_below(relative, deleted) for deleted in deleted_directories
                     ):
                         continue
-                    scanned, discovered, changed_entries = self._scan_directory(
-                        root,
-                        generation_id,
-                        relative,
-                        metrics,
-                        quality_cache,
-                    )
+                    try:
+                        scanned, discovered, changed_entries = self._scan_directory(
+                            root,
+                            generation_id,
+                            relative,
+                            metrics,
+                            quality_cache,
+                        )
+                    except FileNotFoundError:
+                        if relative == ".":
+                            raise
+                        deleted_directories.add(relative)
+                        affected.update(
+                            self.store.remove_subtree(generation_id, relative)
+                        )
+                        continue
                     if metrics.entries_seen > self.max_entries:
                         raise MediaLibraryUnavailableError(
                             "media library scan entry limit was exceeded"
@@ -420,7 +430,26 @@ class MediaLibraryIndex:
         for relative in sorted(set(directories)):
             expected_identity = cached.get(relative)
             if expected_identity is None:
-                changed.add(relative)
+                path = join_relative(root, relative)
+                try:
+                    current = counted_lstat(path, metrics)
+                except FileNotFoundError:
+                    ancestor = (
+                        PurePosixPath(relative).parent.as_posix()
+                        if relative != "."
+                        else "."
+                    )
+                    while ancestor != "." and ancestor not in cached:
+                        ancestor = PurePosixPath(ancestor).parent.as_posix()
+                    if ancestor in cached:
+                        changed.add(ancestor)
+                    continue
+                except OSError as exc:
+                    raise MediaLibraryUnavailableError(
+                        "media library directory identity could not be checked"
+                    ) from exc
+                if not is_linklike(current) and stat.S_ISDIR(current.st_mode):
+                    changed.add(relative)
                 continue
             try:
                 _, identity, _, files = self._read_directory(
@@ -459,9 +488,14 @@ class MediaLibraryIndex:
                 raise MediaLibraryUnavailableError(
                     "media library scan depth limit was exceeded"
                 )
-            scanned, children, changed_entries = self._scan_directory(
-                root, generation_id, relative, metrics, quality_cache
-            )
+            try:
+                scanned, children, changed_entries = self._scan_directory(
+                    root, generation_id, relative, metrics, quality_cache
+                )
+            except FileNotFoundError:
+                if relative == ".":
+                    raise
+                continue
             affected.update(changed_entries)
             if metrics.entries_seen > self.max_entries:
                 raise MediaLibraryUnavailableError(

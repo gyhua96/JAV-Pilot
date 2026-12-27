@@ -209,11 +209,21 @@ class MediaLibraryManager:
                         pass
             except Exception:  # noqa: BLE001 - status exposes only a fixed error code.
                 # A failed incremental reconcile must not lose the precise
-                # refresh hints that triggered it; preserve them for retry.
-                # Requeuing is not an external wake request: retry on the
-                # normal interval instead of spinning while the root is down.
-                with self._wake:
-                    self._pending_paths.update(refresh_paths)
+                # refresh hints that triggered it; preserve them for retry,
+                # dropping hints for directories that no longer exist when the
+                # library root itself is reachable.
+                root = Path(self.config.library_path)
+                if root.is_dir():
+                    retained = [
+                        p
+                        for p in refresh_paths
+                        if not p or p == "." or (root / p).exists()
+                    ]
+                else:
+                    retained = list(refresh_paths)
+                if retained:
+                    with self._wake:
+                        self._pending_paths.update(retained)
             with self._wake:
                 self._wake.wait_for(
                     lambda: self._stop.is_set()

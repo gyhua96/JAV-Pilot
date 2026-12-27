@@ -73,6 +73,8 @@ from ..web_download.variant import (
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_POLL_SECONDS = 2.0
+DEFAULT_CONCURRENCY = 4
+MAX_CONCURRENCY = 16
 DEFAULT_DESCRIPTION_TIMEOUT_SECONDS = 30.0
 MEDIA_WAIT_MIN_SECONDS = 30.0
 MEDIA_WAIT_JITTER_SECONDS = 30
@@ -167,6 +169,7 @@ class MediaMetadataConfig:
     poll_seconds: float = DEFAULT_POLL_SECONDS
     max_attempts: int = MAX_ATTEMPTS
     backup_path: Path = field(default_factory=default_nfo_backup_path)
+    concurrency: int = DEFAULT_CONCURRENCY
 
     @classmethod
     def from_env(cls) -> "MediaMetadataConfig":
@@ -198,18 +201,26 @@ class MediaMetadataConfig:
             maximum=60.0,
             default=DEFAULT_POLL_SECONDS,
         )
+        concurrency = _bounded_int(
+            os.environ.get("JAV_PILOT_MEDIA_METADATA_CONCURRENCY", DEFAULT_CONCURRENCY),
+            minimum=1,
+            maximum=MAX_CONCURRENCY,
+            default=DEFAULT_CONCURRENCY,
+        )
         return cls(
             enabled=enabled,
             database_path=database_path,
             library_path=library_path,
             poll_seconds=poll_seconds,
             backup_path=backup_path,
+            concurrency=concurrency,
         )
 
     def public_dict(self) -> dict[str, object]:
         return {
             "enabled": self.enabled,
             "library_path": self.library_path.as_posix(),
+            "concurrency": self.concurrency,
         }
 
 
@@ -255,13 +266,24 @@ class MediaMetadataManager:
         self._stopping = False
         self._recover_archive_relocations()
         self.store.recover_running()
-        self._worker = threading.Thread(
-            target=self._dispatch,
-            name="jav-media-metadata",
-            daemon=True,
+        worker_count = _bounded_int(
+            self.config.concurrency,
+            minimum=1,
+            maximum=MAX_CONCURRENCY,
+            default=DEFAULT_CONCURRENCY,
         )
+        self._workers = [
+            threading.Thread(
+                target=self._dispatch,
+                name=f"jav-media-metadata-{idx}",
+                daemon=True,
+            )
+            for idx in range(worker_count)
+        ]
+        self._worker = self._workers[0]
         if start_worker:
-            self._worker.start()
+            for worker in self._workers:
+                worker.start()
 
     def enqueue_qb(self, info_hash: str, code: object) -> dict[str, object]:
         self._require_enabled()
@@ -752,9 +774,11 @@ class MediaMetadataManager:
         with self._condition:
             self._stopping = True
             self._condition.notify_all()
-        if self._worker.ident is not None:
-            self._worker.join(timeout=max(0.0, timeout))
-        return not self._worker.is_alive()
+        deadline = time.monotonic() + max(0.0, timeout)
+        for worker in self._workers:
+            if worker.ident is not None:
+                worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        return all(not worker.is_alive() for worker in self._workers)
 
     def process_once(self) -> bool:
         job = self.store.claim_ready()
@@ -2322,6 +2346,22 @@ def _env_bool(name: str, default: bool) -> bool:
     if raw is None:
         return default
     return raw.strip().casefold() in {"1", "true", "yes", "on"}
+
+
+def _bounded_int(
+    value: object,
+    *,
+    minimum: int,
+    maximum: int,
+    default: int,
+) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(parsed, maximum))
 
 
 def _bounded_float(
