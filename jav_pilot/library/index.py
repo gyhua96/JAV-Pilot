@@ -71,6 +71,10 @@ __all__ = [
 ]
 
 
+class _DirectoryChangedDuringScan(RuntimeError):
+    pass
+
+
 class MediaLibraryIndex:
     def __init__(
         self,
@@ -530,13 +534,19 @@ class MediaLibraryIndex:
         metrics: MutableMetrics,
         quality_cache: Mapping[LocalFileIdentity, int | None],
     ) -> tuple[str, DirectoryIdentity, list[str], list[FileRecord]]:
-        for attempt in range(3):
+        for attempt in range(4):
             try:
                 return self._read_directory_once(root, relative, metrics, quality_cache)
             except FileNotFoundError:
-                if attempt == 2:
+                if attempt >= 2:
                     raise
                 time.sleep(0.02 * (attempt + 1))
+            except _DirectoryChangedDuringScan as exc:
+                if attempt == 3:
+                    raise MediaLibraryUnavailableError(
+                        "media library directory changed while it was scanned"
+                    ) from exc
+                time.sleep(0.05 * (attempt + 1))
         raise AssertionError("directory retry loop exhausted")
 
     def _read_directory_once(
@@ -555,7 +565,7 @@ class MediaLibraryIndex:
         entries = scandir_snapshot(directory, metrics)
         after = counted_lstat(directory, metrics)
         if stat_fingerprint(before) != stat_fingerprint(after):
-            raise MediaLibraryUnavailableError(
+            raise _DirectoryChangedDuringScan(
                 "media library directory changed while it was scanned"
             )
         children: list[str] = []

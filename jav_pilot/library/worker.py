@@ -123,7 +123,12 @@ class MediaLibraryManager:
         refresh_paths: tuple[str, ...] = (),
         expected_revision: int | None = None,
     ) -> ReconcileReport:
-        if not self._reconcile_lock.acquire(blocking=False):
+        acquired = (
+            self._reconcile_lock.acquire(timeout=10.0)
+            if force_full
+            else self._reconcile_lock.acquire(blocking=False)
+        )
+        if not acquired:
             raise MediaLibraryConflictError(
                 "media library reconciliation is already running"
             )

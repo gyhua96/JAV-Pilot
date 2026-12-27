@@ -302,7 +302,9 @@ class MediaLibraryRoutes(BaseHandler):
             report = manager.reconcile_now(
                 force_full=True,
                 accept_root_change=action == "accept_root_change",
-                expected_revision=expected_revision,
+                expected_revision=(
+                    expected_revision if action == "accept_root_change" else None
+                ),
             )
             status = manager.status()
         except MediaLibraryConflictError as exc:

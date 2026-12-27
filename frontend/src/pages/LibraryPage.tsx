@@ -198,6 +198,7 @@ function LibraryBrowser() {
       acceptRootChange,
     ),
     onSuccess: () => library.refetch(),
+    onError: () => library.refetch(),
   })
 
   const count = library.data?.count ?? 0
@@ -427,6 +428,7 @@ function LibraryBrowser() {
         {rebuild.isError ? (
           <InlineNotice tone="danger" role="alert">
             {t('索引重建失败，请确认媒体目录可用且页面状态仍是最新版本后重试。')}
+            {rebuild.error instanceof Error && rebuild.error.message ? ` (${rebuild.error.message})` : ''}
           </InlineNotice>
         ) : null}
         {library.isError && library.data ? (
